@@ -17,7 +17,6 @@ import (
 	"github.com/tidepool-org/clinic/clinics"
 	"github.com/tidepool-org/clinic/clinics/merge"
 	clinicsTest "github.com/tidepool-org/clinic/clinics/test"
-	patientsTest "github.com/tidepool-org/clinic/patients/test"
 	"github.com/tidepool-org/clinic/sites"
 	sitesTest "github.com/tidepool-org/clinic/sites/test"
 )
@@ -61,6 +60,42 @@ var _ = Describe("Sites", func() {
 			plans := merge.SitesPlans(th.Plans())
 			Expect(plans.GetRenamedSitesCount()).To(Equal(len(dups)))
 		})
+
+		DescribeTable("names source sites so that no two sites in the target match",
+			func(sourceNames, targetNames []string, expected ...plannedSite) {
+				_, th := newSitesTestHelper(GinkgoT())
+				sourceSites := th.createSourceSites(sourceNames...)
+				targetSites := th.createTargetSites(targetNames...)
+				plans := th.Plans()
+
+				matchers := []any{}
+				for i, site := range sourceSites {
+					matchers = append(matchers, SatisfyAll(HaveField("Site", site),
+						HaveField("Action", expected[i].action), HaveField("Name()", expected[i].name)))
+				}
+				for _, site := range targetSites {
+					matchers = append(matchers, SatisfyAll(HaveField("Site", site),
+						HaveField("Action", merge.SiteActionRetain), HaveField("Name()", site.Name)))
+				}
+				Expect(plans).To(ConsistOf(matchers...))
+
+				seen := map[string]bool{}
+				for _, plan := range plans {
+					name := strings.ToLower(plan.Name())
+					Expect(seen[name]).To(BeFalse(), name)
+					seen[name] = true
+				}
+			},
+			Entry("a source site that differs from a target site only in case",
+				[]string{"north"}, []string{"North"},
+				plannedSite{merge.SiteActionRename, "north (2)"}),
+			Entry("a rename that would take the name of another source site",
+				[]string{"North", "North (2)"}, []string{"North"},
+				plannedSite{merge.SiteActionRename, "North (3)"}, plannedSite{merge.SiteActionMove, "North (2)"}),
+			Entry("two source sites that both have the name of a target site",
+				[]string{"North", "North (2)"}, []string{"North", "North (2)"},
+				plannedSite{merge.SiteActionRename, "North (3)"}, plannedSite{merge.SiteActionRename, "North (4)"}),
+		)
 
 		It("counts resulting sites", func() {
 			_, th := newSitesTestHelper(GinkgoT())
@@ -111,11 +146,19 @@ var _ = Describe("Sites", func() {
 	})
 
 	Describe("Executor", func() {
+		It("creates the source patient site without enforcing the site limit", func() {
+			ctx, th := newSitesTestHelper(GinkgoT())
+			plan := merge.SitePlan{Site: sites.Site{Name: "Merged from source"}, Action: merge.SiteActionCreate, TargetClinicId: th.Target.Id}
+
+			th.Clinics.EXPECT().CreateSiteIgnoringLimit(gomock.Any(), th.Target.Id.Hex(), &plan.Site)
+			Expect(merge.NewSitePlanExecutor(th.Logger, th.Clinics).Execute(ctx, plan)).To(Succeed())
+		})
+
 		It("creates sites in the target clinic that don't exist", func() {
 			ctx, th := newSitesTestHelper(GinkgoT())
 			srcSite := th.createSourceSites("src1")[0]
 			targetID := th.Target.Id.Hex()
-			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics, th.Patients)
+			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics)
 
 			th.Clinics.EXPECT().CreateSiteIgnoringLimit(gomock.Any(), targetID, &srcSite)
 			for _, plan := range th.Plans() {
@@ -127,14 +170,10 @@ var _ = Describe("Sites", func() {
 			ctx, th := newSitesTestHelper(GinkgoT())
 			dups := th.createDuplicateSites("dup1")[0]
 			targetID := th.Target.Id.Hex()
-			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics, th.Patients)
+			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics)
 
-			th.Clinics.EXPECT().Get(gomock.Any(), targetID).
-				Return(th.Target, nil).AnyTimes()
 			th.Clinics.EXPECT().CreateSiteIgnoringLimit(gomock.Any(), targetID,
 				incrementedSiteMatcher(dups.Target))
-			th.Patients.EXPECT().UpdateSites(gomock.Any(), targetID, dups.Source.Id.Hex(),
-				incrementedSiteMatcher(dups.Source))
 			for _, plan := range th.Plans() {
 				Expect(executor.Execute(ctx, plan)).To(Succeed(), plan.Name())
 			}
@@ -148,26 +187,37 @@ var _ = Describe("Sites", func() {
 				th.createTargetSites(fmt.Sprintf("%s (%d)", dups.Target.Name, i+2))
 			}
 			targetID := th.Target.Id.Hex()
-			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics, th.Patients)
+			executor := merge.NewSitePlanExecutor(th.Logger, th.Clinics)
 
-			th.Clinics.EXPECT().Get(gomock.Any(), targetID).
-				Return(th.Target, nil).AnyTimes()
 			th.Clinics.EXPECT().CreateSiteIgnoringLimit(gomock.Any(), targetID,
 				incrementedSiteMatcherN(dups.Target, times+2))
-			th.Patients.EXPECT().UpdateSites(gomock.Any(), targetID, dups.Source.Id.Hex(),
-				incrementedSiteMatcherN(dups.Source, times+2))
 			for _, plan := range th.Plans() {
 				Expect(executor.Execute(ctx, plan)).To(Succeed(), plan.Name())
 			}
 		})
+
+		It("creates a renamed site under its planned name", func() {
+			ctx, th := newSitesTestHelper(GinkgoT())
+			site := sitesTest.Random()
+			planned := site.Name + " (7)"
+			plan := merge.SitePlan{Site: site, Action: merge.SiteActionRename, ExpectedRename: planned, TargetClinicId: th.Target.Id}
+
+			th.Clinics.EXPECT().CreateSiteIgnoringLimit(gomock.Any(), th.Target.Id.Hex(), &sites.Site{Id: site.Id, Name: planned})
+			Expect(merge.NewSitePlanExecutor(th.Logger, th.Clinics).Execute(ctx, plan)).To(Succeed())
+		})
 	})
 })
 
+// plannedSite is the action and post-merge name expected of a source site's plan.
+type plannedSite struct {
+	action merge.SiteAction
+	name   string
+}
+
 type sitesTestHelper struct {
-	Source   *clinics.Clinic
-	Target   *clinics.Clinic
-	Clinics  *clinicsTest.MockService
-	Patients *patientsTest.MockService
+	Source  *clinics.Clinic
+	Target  *clinics.Clinic
+	Clinics *clinicsTest.MockService
 
 	Logger *zap.SugaredLogger
 
@@ -189,12 +239,11 @@ func newSitesTestHelper(t FullGinkgoTInterface) (context.Context, *sitesTestHelp
 	targetClinic := clinicsTest.RandomClinic()
 	targetClinic.Sites = []sites.Site{}
 	return ctx, &sitesTestHelper{
-		Source:   sourceClinic,
-		Target:   targetClinic,
-		Clinics:  clinicsTest.NewMockService(ctrl),
-		Patients: patientsTest.NewMockService(ctrl),
-		Logger:   logger,
-		t:        t,
+		Source:  sourceClinic,
+		Target:  targetClinic,
+		Clinics: clinicsTest.NewMockService(ctrl),
+		Logger:  logger,
+		t:       t,
 	}
 }
 

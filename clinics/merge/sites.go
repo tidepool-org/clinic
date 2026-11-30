@@ -3,12 +3,12 @@ package merge
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.uber.org/zap"
 
 	"github.com/tidepool-org/clinic/clinics"
-	"github.com/tidepool-org/clinic/patients"
 	"github.com/tidepool-org/clinic/sites"
 )
 
@@ -16,6 +16,8 @@ type SiteAction string
 
 const (
 	SiteActionInvalid SiteAction = ""
+	// SiteActionCreate the site in the target clinic, for the source patient site option.
+	SiteActionCreate SiteAction = "CREATE"
 	// SiteActionMove the site from the source clinic to the target clinic.
 	SiteActionMove SiteAction = "MOVE"
 	// SiteActionRetain the site in the target clinic.
@@ -87,6 +89,30 @@ func (s SitesPlans) GetRenamedSitesCount() int {
 	return count
 }
 
+// sourceSiteNames maps each source site's id to its name in the target clinic after a merge.
+// Site names are unique within a clinic, so a source site that has a target site's name is
+// renamed to one that no other site in the merged clinic has.
+func sourceSiteNames(sourceSites, targetSites []sites.Site) (map[primitive.ObjectID]string, error) {
+	reserved := slices.Clone(targetSites)
+	for _, site := range sourceSites {
+		if !sites.SiteExistsWithName(targetSites, site.Name) {
+			reserved = append(reserved, site)
+		}
+	}
+	names := make(map[primitive.ObjectID]string, len(sourceSites))
+	for _, site := range sourceSites {
+		name, err := sites.MaybeRenameSite(site, reserved)
+		if err != nil {
+			return nil, err
+		}
+		if name != site.Name {
+			reserved = append(reserved, sites.Site{Name: name})
+		}
+		names[site.Id] = name
+	}
+	return names, nil
+}
+
 type SourceSiteMergePlanner struct {
 	site sites.Site
 
@@ -111,16 +137,13 @@ func (s *SourceSiteMergePlanner) Plan(ctx context.Context) (SitePlan, error) {
 		TargetClinicId:  s.target.Id,
 	}
 
-	for _, tgtSite := range s.target.Sites {
-		if tgtSite.Name == s.site.Name {
-			plan.Action = SiteActionRename
-			newName, err := sites.MaybeRenameSite(plan.Site, s.target.Sites)
-			if err != nil {
-				return SitePlan{}, err
-			}
-			plan.ExpectedRename = newName
-			break
+	if sites.SiteExistsWithName(s.target.Sites, s.site.Name) {
+		names, err := sourceSiteNames(s.source.Sites, s.target.Sites)
+		if err != nil {
+			return SitePlan{}, err
 		}
+		plan.Action = SiteActionRename
+		plan.ExpectedRename = names[s.site.Id]
 	}
 
 	return plan, nil
@@ -151,22 +174,23 @@ func (t *TargetSiteMergePlanner) Plan(ctx context.Context) (SitePlan, error) {
 }
 
 type SitePlanExecutor struct {
-	logger          *zap.SugaredLogger
-	clinicsService  clinics.Service
-	patientsService patients.Service
+	logger         *zap.SugaredLogger
+	clinicsService clinics.Service
 }
 
-func NewSitePlanExecutor(logger *zap.SugaredLogger, clinicsService clinics.Service, patientsService patients.Service) *SitePlanExecutor {
+func NewSitePlanExecutor(logger *zap.SugaredLogger, clinicsService clinics.Service) *SitePlanExecutor {
 	return &SitePlanExecutor{
-		logger:          logger,
-		clinicsService:  clinicsService,
-		patientsService: patientsService,
+		logger:         logger,
+		clinicsService: clinicsService,
 	}
 }
 
 func (t *SitePlanExecutor) Execute(ctx context.Context, plan SitePlan) error {
 	logger := t.logger.With("site", plan.Site)
 	switch plan.Action {
+	case SiteActionCreate:
+		_, err := t.clinicsService.CreateSiteIgnoringLimit(ctx, plan.TargetClinicId.Hex(), &plan.Site)
+		return err
 	case SiteActionRetain:
 		logger.Debug("retaining existing target site")
 	case SiteActionMove:
@@ -177,28 +201,10 @@ func (t *SitePlanExecutor) Execute(ctx context.Context, plan SitePlan) error {
 		}
 		logger.Debug("created new target site")
 	case SiteActionRename:
-		targetClinic, err := t.clinicsService.Get(ctx, plan.TargetClinicId.Hex())
-		if err != nil {
-			return fmt.Errorf("unable to get target clinic for site %s: %s", plan.Name(), err)
-		}
-		targetSites := targetClinic.Sites
-		newName, err := sites.MaybeRenameSite(plan.Site, targetSites)
-		if err != nil {
-			return err
-		}
-		if newName == plan.Site.Name {
-			logger.Debug("a site marked RENAME didn't need a rename; strange")
-			return nil
-		}
 		prevName := plan.Site.Name
-		plan.Site.Name = newName
-		_, err = t.clinicsService.CreateSiteIgnoringLimit(ctx, plan.TargetClinicId.Hex(), &plan.Site)
-		if err != nil {
-			return err
-		}
-
-		err = t.patientsService.UpdateSites(ctx, plan.TargetClinicId.Hex(),
-			plan.Site.Id.Hex(), &plan.Site)
+		plan.Site.Name = plan.ExpectedRename
+		// Source patients pick up the new name when they are moved, after all sites
+		_, err := t.clinicsService.CreateSiteIgnoringLimit(ctx, plan.TargetClinicId.Hex(), &plan.Site)
 		if err != nil {
 			return err
 		}
