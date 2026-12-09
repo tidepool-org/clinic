@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -38,6 +39,7 @@ import (
 	patientsRepository "github.com/tidepool-org/clinic/patients/repository"
 	patientsService "github.com/tidepool-org/clinic/patients/service"
 	patientsTest "github.com/tidepool-org/clinic/patients/test"
+	"github.com/tidepool-org/clinic/pointer"
 	"github.com/tidepool-org/clinic/sites"
 	"github.com/tidepool-org/clinic/store"
 	dbTest "github.com/tidepool-org/clinic/store/test"
@@ -165,7 +167,7 @@ func (t *ClinicMergeTest) Init(params mergeTest.Params) {
 	Expect(len(res.InsertedIDs)).To(Equal(len(t.sourcePatients) + len(t.targetPatients)))
 
 	t.planner = merge.NewClinicMergePlanner(t.clinicsService, t.patientsService,
-		t.cliniciansService, data.Source.Id.Hex(), data.Target.Id.Hex())
+		t.cliniciansService, data.Source.Id.Hex(), data.Target.Id.Hex(), merge.Options{})
 }
 
 var _ = Describe("New Clinic Merge Planner", Ordered, func() {
@@ -294,6 +296,29 @@ var _ = Describe("New Clinic Merge Planner", Ordered, func() {
 		Expect(ids).To(ConsistOf(expected))
 	})
 
+	It("leaves every patient with sites as the target clinic names them", func() {
+		merged, err := t.clinicsService.Get(context.Background(), t.target.Id.Hex())
+		Expect(err).To(Succeed())
+		clinicSites := map[primitive.ObjectID]sites.Site{}
+		for _, site := range merged.Sites {
+			clinicSites[site.Id] = sites.Site{Id: site.Id, Name: site.Name}
+		}
+
+		clinicId := t.target.Id.Hex()
+		result, err := t.patientsService.List(context.Background(), &patients.Filter{ClinicId: &clinicId}, store.DefaultPagination().WithLimit(100000), nil)
+		Expect(err).ToNot(HaveOccurred())
+		for _, p := range result.Patients {
+			if p.Sites == nil {
+				continue
+			}
+			seen := mapset.NewSet[primitive.ObjectID]()
+			for _, site := range *p.Sites {
+				Expect(site).To(Equal(clinicSites[site.Id]), *p.UserId)
+				Expect(seen.Add(site.Id)).To(BeTrue(), *p.UserId)
+			}
+		}
+	})
+
 	It("moves the source clinician to the target clinic and retains the target clinic admin", func() {
 		clinicId := t.target.Id.Hex()
 		filter := clinicians.Filter{ClinicId: &clinicId}
@@ -311,6 +336,15 @@ var _ = Describe("New Clinic Merge Planner", Ordered, func() {
 			*t.targetAdmin.UserId,
 		}
 		Expect(ids).To(ConsistOf(expected))
+	})
+
+	It("persists no consent record when no clinician confirmed the merge", func() {
+		var persisted struct {
+			Plan bson.M `bson:"plan"`
+		}
+		filter := bson.M{"planId": t.planId, "type": "clinic"}
+		Expect(t.db.Collection("merge_plans").FindOne(context.Background(), filter).Decode(&persisted)).To(Succeed())
+		Expect(persisted.Plan).ToNot(HaveKey("consent"))
 	})
 
 	It("removes the source clinic", func() {
@@ -416,6 +450,343 @@ var _ = Describe("New Clinic Merge Planner", Ordered, func() {
 			"plan.source._id": t.source.Id,
 			"plan.target._id": t.target.Id,
 		}, 1)
+	})
+})
+
+var _ = Describe("Clinic Merge with source patient tag, site and consent", Ordered, func() {
+	var t *ClinicMergeTest
+	var tagName string
+	const siteName = "Merged from source"
+	var sourceUserIds mapset.Set[string]
+	var consent merge.Consent
+
+	BeforeAll(func() {
+		t = NewClinicMergeTest()
+		t.Init(mergeTest.Params{
+			UniquePatientCount:     patientCount,
+			DuplicateAccountsCount: duplicateAccountsCount,
+		})
+		sourceUserIds = mapset.NewSet[string]()
+		for _, p := range t.sourcePatients {
+			sourceUserIds.Add(*p.UserId)
+		}
+
+		// Reuse an existing target tag and create a new site
+		tagName = t.target.PatientTags[0].Name
+		t.planner = merge.NewClinicMergePlanner(t.clinicsService, t.patientsService, t.cliniciansService,
+			t.source.Id.Hex(), t.target.Id.Hex(), merge.Options{SourcePatientTag: &tagName, SourcePatientSite: pointer.FromAny(siteName)})
+
+		var err error
+		t.plan, err = t.planner.Plan(context.Background())
+		Expect(err).ToNot(HaveOccurred())
+		consent = merge.Consent{
+			ConfirmingUserId: *t.targetAdmin.UserId,
+			ConfirmingName:   *t.targetAdmin.Name,
+			ConfirmingEmail:  *t.targetAdmin.Email,
+			ConfirmedAt:      time.Now().UTC(),
+			Confirmed:        true,
+		}
+		t.plan.Consent = &consent
+		t.planId, err = t.executor.Execute(context.Background(), t.plan)
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	AfterAll(func() {
+		t.app.RequireStop()
+		_, err := dbTest.GetTestDatabase().Collection("patients").DeleteMany(context.Background(), bson.M{})
+		Expect(err).To(Succeed())
+	})
+
+	getTarget := func() *clinics.Clinic {
+		target, err := t.clinicsService.Get(context.Background(), t.target.Id.Hex())
+		Expect(err).ToNot(HaveOccurred())
+		return target
+	}
+
+	It("reuses the existing tag and creates the site once", func() {
+		target := getTarget()
+		tagCount, siteCount := 0, 0
+		for _, tag := range target.PatientTags {
+			if tag.Name == tagName {
+				tagCount++
+			}
+		}
+		for _, site := range target.Sites {
+			if site.Name == siteName {
+				siteCount++
+			}
+		}
+		Expect(tagCount).To(Equal(1))
+		Expect(siteCount).To(Equal(1))
+		Expect(target.PatientTags).To(HaveLen(t.plan.TagsPlans.GetResultingTagsCount()))
+	})
+
+	It("applies the tag and site to every patient from the source and to no other patient", func() {
+		target := getTarget()
+		var tagId primitive.ObjectID
+		for _, tag := range target.PatientTags {
+			if tag.Name == tagName {
+				tagId = *tag.Id
+			}
+		}
+		originalTargetPatients := make(map[string]patients.Patient)
+		for _, p := range t.targetPatients {
+			originalTargetPatients[*p.UserId] = p
+		}
+
+		clinicId := t.target.Id.Hex()
+		result, err := t.patientsService.List(context.Background(), &patients.Filter{ClinicId: &clinicId}, store.DefaultPagination().WithLimit(100000), nil)
+		Expect(err).ToNot(HaveOccurred())
+		for _, p := range result.Patients {
+			siteNames := mapset.NewSet[string]()
+			if p.Sites != nil {
+				for _, site := range *p.Sites {
+					siteNames.Add(site.Name)
+				}
+			}
+			if sourceUserIds.Contains(*p.UserId) {
+				Expect(*p.Tags).To(ContainElement(tagId))
+				Expect(siteNames.Contains(siteName)).To(BeTrue())
+			} else {
+				original := originalTargetPatients[*p.UserId]
+				Expect(*p.Tags).To(ConsistOf(*original.Tags))
+				Expect(siteNames.Contains(siteName)).To(BeFalse())
+			}
+		}
+	})
+
+	It("persists the consent record with the merge plan", func() {
+		var persisted struct {
+			Plan struct {
+				Consent *merge.Consent `bson:"consent"`
+			} `bson:"plan"`
+		}
+		filter := bson.M{"planId": t.planId, "type": "clinic"}
+		Expect(t.db.Collection("merge_plans").FindOne(context.Background(), filter).Decode(&persisted)).To(Succeed())
+		Expect(persisted.Plan.Consent).ToNot(BeNil())
+
+		stored := *persisted.Plan.Consent
+		Expect(stored.ConfirmedAt).To(BeTemporally("~", consent.ConfirmedAt, time.Millisecond))
+		stored.ConfirmedAt = consent.ConfirmedAt
+		Expect(stored).To(Equal(merge.Consent{
+			ConfirmingUserId: consent.ConfirmingUserId,
+			ConfirmingName:   consent.ConfirmingName,
+			ConfirmingEmail:  consent.ConfirmingEmail,
+			ConfirmedAt:      consent.ConfirmedAt,
+			SourceId:         t.source.Id.Hex(),
+			SourceName:       *t.source.Name,
+			TargetId:         t.target.Id.Hex(),
+			TargetName:       *t.target.Name,
+			Confirmed:        true,
+			SourceDeleted:    true,
+		}))
+	})
+})
+
+var _ = Describe("Clinic Merge with a source patient tag that nearly matches a target tag", func() {
+	It("reuses the target tag instead of failing to create a duplicate", func() {
+		ctx := context.Background()
+		t := NewClinicMergeTest()
+		t.Init(mergeTest.Params{UniquePatientCount: 1})
+		DeferCleanup(func() {
+			t.app.RequireStop()
+			_, err := dbTest.GetTestDatabase().Collection("patients").DeleteMany(ctx, bson.M{})
+			Expect(err).To(Succeed())
+		})
+
+		// Tags whose names differ only by case or spaces count as duplicates, e.g. "12 Acme Inc"
+		// and "12  ACME  INC"
+		existing := t.target.PatientTags[0]
+		requestedTag := strings.ToUpper(strings.ReplaceAll(existing.Name, " ", "  "))
+		Expect(requestedTag).ToNot(Equal(existing.Name))
+		planner := merge.NewClinicMergePlanner(t.clinicsService, t.patientsService, t.cliniciansService,
+			t.source.Id.Hex(), t.target.Id.Hex(), merge.Options{SourcePatientTag: &requestedTag})
+
+		plan, err := planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		_, err = t.executor.Execute(ctx, plan)
+		Expect(err).ToNot(HaveOccurred())
+
+		target, err := t.clinicsService.Get(ctx, t.target.Id.Hex())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target.PatientTags).To(HaveLen(plan.TagsPlans.GetResultingTagsCount()))
+		for _, tag := range target.PatientTags {
+			Expect(tag.Name).ToNot(Equal(requestedTag))
+		}
+		moved, err := t.patientsService.Get(ctx, t.target.Id.Hex(), *t.sourcePatients[0].UserId)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(*moved.Tags).To(ContainElement(*existing.Id))
+	})
+})
+
+var _ = Describe("Clinic Merge with colliding site names", func() {
+	var t *ClinicMergeTest
+	ctx := context.Background()
+
+	BeforeEach(func() {
+		t = NewClinicMergeTest()
+		t.Init(mergeTest.Params{UniquePatientCount: 1})
+		DeferCleanup(func() {
+			t.app.RequireStop()
+			_, err := dbTest.GetTestDatabase().Collection("patients").DeleteMany(ctx, bson.M{})
+			Expect(err).To(Succeed())
+		})
+	})
+
+	createSite := func(clinic clinics.Clinic, name string) sites.Site {
+		site, err := t.clinicsService.CreateSite(ctx, clinic.Id.Hex(), &sites.Site{Name: name})
+		Expect(err).ToNot(HaveOccurred())
+		return sites.Site{Id: site.Id, Name: site.Name}
+	}
+
+	havePlan := func(site sites.Site, action merge.SiteAction, name string) types.GomegaMatcher {
+		return ContainElement(SatisfyAll(HaveField("Site.Id", site.Id), HaveField("Action", action), HaveField("Name()", name)))
+	}
+
+	haveSite := func(id primitive.ObjectID, name string) types.GomegaMatcher {
+		return ContainElement(SatisfyAll(HaveField("Id", id), HaveField("Name", name)))
+	}
+
+	It("renames a source site that differs from a target site only in case", func() {
+		sourceSite := createSite(t.source, "north")
+		targetSite := createSite(t.target, "North")
+		patient := t.sourcePatients[0]
+		_, err := t.db.Collection("patients").UpdateOne(ctx,
+			bson.M{"clinicId": t.source.Id, "userId": patient.UserId},
+			bson.M{"$set": bson.M{"sites": []sites.Site{sourceSite}}})
+		Expect(err).ToNot(HaveOccurred())
+
+		plan, err := t.planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(plan.SitesPlans).To(havePlan(sourceSite, merge.SiteActionRename, "north (2)"))
+		_, err = t.executor.Execute(ctx, plan)
+		Expect(err).ToNot(HaveOccurred())
+
+		target, err := t.clinicsService.Get(ctx, t.target.Id.Hex())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target.Sites).To(haveSite(targetSite.Id, "North"))
+		Expect(target.Sites).To(haveSite(sourceSite.Id, "north (2)"))
+		moved, err := t.patientsService.Get(ctx, t.target.Id.Hex(), *patient.UserId)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(*moved.Sites).To(ConsistOf(sites.Site{Id: sourceSite.Id, Name: "north (2)"}))
+	})
+
+	It("renames a source site past the name of another source site", func() {
+		north := createSite(t.source, "North")
+		north2 := createSite(t.source, "North (2)")
+		targetNorth := createSite(t.target, "North")
+
+		plan, err := t.planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(plan.SitesPlans).To(havePlan(north, merge.SiteActionRename, "North (3)"))
+		Expect(plan.SitesPlans).To(havePlan(north2, merge.SiteActionMove, "North (2)"))
+		_, err = t.executor.Execute(ctx, plan)
+		Expect(err).ToNot(HaveOccurred())
+
+		target, err := t.clinicsService.Get(ctx, t.target.Id.Hex())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target.Sites).To(HaveLen(plan.SitesPlans.GetResultingSitesCount()))
+		Expect(target.Sites).To(haveSite(targetNorth.Id, "North"))
+		Expect(target.Sites).To(haveSite(north2.Id, "North (2)"))
+		Expect(target.Sites).To(haveSite(north.Id, "North (3)"))
+	})
+})
+
+var _ = Describe("Clinic Merge with a tag conflict", func() {
+	var t *ClinicMergeTest
+	ctx := context.Background()
+
+	BeforeEach(func() {
+		t = NewClinicMergeTest()
+		t.Init(mergeTest.Params{UniquePatientCount: 1})
+		DeferCleanup(func() {
+			t.app.RequireStop()
+			_, err := dbTest.GetTestDatabase().Collection("patients").DeleteMany(ctx, bson.M{})
+			Expect(err).To(Succeed())
+		})
+	})
+
+	getClinic := func(clinic clinics.Clinic) *clinics.Clinic {
+		result, err := t.clinicsService.Get(ctx, clinic.Id.Hex())
+		Expect(err).ToNot(HaveOccurred())
+		return result
+	}
+
+	// fillTargetTags adds tags to the target until a merge results in the maximum number of tags.
+	fillTargetTags := func() {
+		plan, err := t.planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		for i := plan.TagsPlans.GetResultingTagsCount(); i < clinics.MaximumPatientTags; i++ {
+			_, err := t.clinicsService.CreatePatientTag(ctx, t.target.Id.Hex(), fmt.Sprintf("filler %d", i))
+			Expect(err).ToNot(HaveOccurred())
+		}
+	}
+
+	planWithSourcePatientTag := func(tag string) merge.ClinicMergePlan {
+		plan, err := merge.NewClinicMergePlanner(t.clinicsService, t.patientsService, t.cliniciansService,
+			t.source.Id.Hex(), t.target.Id.Hex(), merge.Options{SourcePatientTag: &tag}).Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		return plan
+	}
+
+	// expectPrevented executes the plan and expects a bad request that leaves both clinics with
+	// their tags and sites, and the source patient in the source clinic.
+	expectPrevented := func(plan merge.ClinicMergePlan) {
+		sourceBefore, targetBefore := getClinic(t.source), getClinic(t.target)
+
+		Expect(plan.PreventsMerge()).To(BeTrue())
+		_, err := t.executor.Execute(ctx, plan)
+		Expect(err).To(MatchError(errs.BadRequest))
+
+		source, target := getClinic(t.source), getClinic(t.target)
+		Expect(source.PatientTags).To(Equal(sourceBefore.PatientTags))
+		Expect(source.Sites).To(Equal(sourceBefore.Sites))
+		Expect(target.PatientTags).To(Equal(targetBefore.PatientTags))
+		Expect(target.Sites).To(Equal(targetBefore.Sites))
+		_, err = t.patientsService.Get(ctx, t.source.Id.Hex(), *t.sourcePatients[0].UserId)
+		Expect(err).ToNot(HaveOccurred())
+	}
+
+	It("prevents a merge that results in more than the maximum number of tags", func() {
+		fillTargetTags()
+		_, err := t.clinicsService.CreatePatientTag(ctx, t.source.Id.Hex(), "one too many")
+		Expect(err).ToNot(HaveOccurred())
+		plan, err := t.planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+
+		Expect(plan.TagsPlans.GetResultingTagsCount()).To(Equal(clinics.MaximumPatientTags + 1))
+		expectPrevented(plan)
+	})
+
+	It("prevents a merge whose source patient tag exceeds the maximum number of tags", func() {
+		fillTargetTags()
+		plan := planWithSourcePatientTag("Merged from source")
+
+		Expect(plan.TagsPlans.GetResultingTagsCount()).To(Equal(clinics.MaximumPatientTags + 1))
+		expectPrevented(plan)
+	})
+
+	It("allows a source patient tag that matches an existing tag at the maximum number of tags", func() {
+		fillTargetTags()
+		existing := getClinic(t.target).PatientTags[0]
+		plan := planWithSourcePatientTag(existing.Name)
+
+		Expect(plan.PreventsMerge()).To(BeFalse())
+		_, err := t.executor.Execute(ctx, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(getClinic(t.target).PatientTags).To(HaveLen(clinics.MaximumPatientTags))
+	})
+
+	It("prevents a merge with a source tag that differs from a target tag only in case", func() {
+		_, err := t.clinicsService.CreatePatientTag(ctx, t.source.Id.Hex(), "type 1")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = t.clinicsService.CreatePatientTag(ctx, t.target.Id.Hex(), "Type 1")
+		Expect(err).ToNot(HaveOccurred())
+		plan, err := t.planner.Plan(ctx)
+		Expect(err).ToNot(HaveOccurred())
+
+		Expect(plan.TagsPlans.PreventsMerge()).To(BeTrue())
+		expectPrevented(plan)
 	})
 })
 
